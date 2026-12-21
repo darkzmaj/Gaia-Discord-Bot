@@ -1291,6 +1291,7 @@ impl BackupService {
             backup: backup.clone(),
             restore_id: restore_id.clone(),
             user_id: user_id.to_string(),
+            actor_roles: Some(Vec::new()),
             started_at_ms,
             last_progress_at_ms: started_at_ms,
             phase_started_at_ms: started_at_ms,
@@ -1854,6 +1855,8 @@ struct Run<'a> {
     backup: GuildBackup,
     restore_id: String,
     user_id: String,
+    /// The restoring member's role ids, read in `preflight`; `None` for the guild owner, who is exempt from the hierarchy.
+    actor_roles: Option<Vec<String>>,
     started_at_ms: i64,
     last_progress_at_ms: i64,
     phase_started_at_ms: i64,
@@ -2215,8 +2218,16 @@ impl Run<'_> {
         self.svc.fetch_state(self.guild_id).await
     }
 
-    async fn preflight(&self) -> anyhow::Result<()> {
+    async fn preflight(&mut self) -> anyhow::Result<()> {
         let state = self.state().await?;
+        // Like the dashboard's role management (admin_ui managed_role_error), a restore may only delete, strip,
+        // assign or position roles below the restoring member's highest role; the guild owner is exempt.
+        self.actor_roles = if state.raw["owner_id"] == self.user_id.as_str() {
+            None
+        } else {
+            let member = self.http().get_member(self.guild_id, UserId::new(snowflake(&self.user_id)?)).await?;
+            Some(member.roles.iter().map(|r| r.to_string()).collect())
+        };
         if state.me.is_none() {
             return Ok(()); // partial state; Discord still authoritatively checks every call.
         }
@@ -2225,6 +2236,16 @@ impl Run<'_> {
             anyhow::bail!("Gaia needs Manage Channels, Manage Roles, and Manage Server before a full restore can begin.");
         }
         Ok(())
+    }
+
+    /// The restoring member's highest role (at least @everyone); `None` for the guild owner.
+    fn actor_highest(&self, state: &GuildState) -> Option<Rank> {
+        let ids = self.actor_roles.as_ref()?;
+        let held = state.roles().iter().filter(|r| r["id"] == state.id.as_str() || ids.iter().any(|id| r["id"] == id.as_str()));
+        Some(held.map(GuildState::rank).max().unwrap_or((0, std::cmp::Reverse(0))))
+    }
+    fn actor_outranks(&self, state: &GuildState, role: &Value) -> bool {
+        self.actor_highest(state).is_none_or(|actor| actor > GuildState::rank(role))
     }
 
     async fn delete_destination_state(&mut self) -> anyhow::Result<()> {
@@ -2278,6 +2299,10 @@ impl Run<'_> {
             let name = js_string(&role["name"]);
             if !state.role_editable(role) {
                 self.warnings.push(format!("Destination role {name} is above Gaia's hierarchy and was preserved."));
+                continue;
+            }
+            if !self.actor_outranks(&state, role) {
+                self.warnings.push(format!("Destination role {name} is not below your highest role and was preserved."));
                 continue;
             }
             let deleted = self
@@ -2338,7 +2363,8 @@ impl Run<'_> {
 
     async fn apply_role_hierarchy(&mut self, snapshot: &Snapshot) -> anyhow::Result<()> {
         let state = self.state().await?;
-        let ceiling = state.highest().filter(|_| state.me.is_some()).and_then(|r| r["position"].as_i64()).unwrap_or((1 << 53) - 1);
+        let gaia_ceiling = state.highest().filter(|_| state.me.is_some()).and_then(|r| r["position"].as_i64()).unwrap_or((1 << 53) - 1);
+        let ceiling = self.actor_highest(&state).map_or(gaia_ceiling, |actor| gaia_ceiling.min(actor.0));
         let mut roles: Vec<&Value> = snapshot.roles.iter().collect();
         roles.sort_by_key(|r| r["position"].as_i64().unwrap_or(0));
         for saved in roles {
@@ -2361,7 +2387,7 @@ impl Run<'_> {
             }
             let position = saved["position"].as_i64().unwrap_or(0);
             if position >= ceiling {
-                self.warnings.push(format!("Role {name} was placed below Gaia's highest role instead of its source position."));
+                self.warnings.push(format!("Role {name} was placed below Gaia's or your highest role instead of its source position."));
             }
             let target = position.min((ceiling - 1).max(1)).clamp(0, i64::from(u16::MAX)) as u16;
             let moved = self.http().edit_role_position(self.guild_id, RoleId::new(snowflake(&mapped)?), target, Some(REASON)).await;
@@ -2535,7 +2561,7 @@ impl Run<'_> {
             state
                 .roles()
                 .iter()
-                .filter(|r| r["id"] != self.key.as_str() && r["managed"] != true && state.role_editable(r))
+                .filter(|r| r["id"] != self.key.as_str() && r["managed"] != true && state.role_editable(r) && self.actor_outranks(&state, r))
                 .map(|r| js_string(&r["id"]))
                 .collect(),
         );
@@ -3270,6 +3296,7 @@ mod harness_tests {
             },
             restore_id: "restore".into(),
             user_id: ADMIN.to_string(),
+            actor_roles: None,
             started_at_ms: now,
             last_progress_at_ms: now,
             phase_started_at_ms: now,
@@ -3497,6 +3524,36 @@ mod harness_tests {
         run.delete_destination_state().await.unwrap();
         assert_eq!(mutations(&h), ["DELETE /channels/100", "DELETE /channels/101", "DELETE /guilds/1/roles/30"]);
         assert!(run.critical.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_preserves_and_does_not_strip_roles_at_or_above_a_non_owner_actor() {
+        let h = Harness::start().await;
+        // Gaia (20, pos 4) outranks everything; the restoring admin (5) holds Mod-Admin (30, pos 2), below Head-Admin (31, pos 3).
+        h.seed(GuildSeed::new(G, "Guild").bot(&[20]).member(ADMIN, &[30]).member(6, &[31, 32]));
+        let mut gaia = role_json(20, "Gaia", 4, Permissions::empty());
+        gaia["tags"] = json!({"bot_id": BOT_ID.to_string()});
+        let roles = json!([
+            role_json(G, "@everyone", 0, Permissions::empty()),
+            role_json(32, "low", 1, Permissions::empty()),
+            role_json(30, "Mod-Admin", 2, Permissions::ADMINISTRATOR),
+            role_json(31, "Head-Admin", 3, Permissions::ADMINISTRATOR),
+            gaia,
+        ]);
+        destination(&h, raw_guild(json!({"roles": roles})), json!([]));
+        let svc = service(&h, h.repo.clone());
+        let mut run = run(&svc);
+        run.preflight().await.unwrap();
+        assert_eq!(run.actor_roles, Some(vec!["30".to_string()]), "the guild owner (Gaia here) is not the actor");
+        run.delete_destination_state().await.unwrap();
+        assert_eq!(mutations(&h), ["DELETE /guilds/1/roles/32"], "Mod-Admin and Head-Admin are not below the actor");
+        let mut snap = snapshot(json!({}), vec![json!({"id": "top", "name": "Top", "position": 9})], vec![]);
+        snap.members = vec![SnapshotMember { user_id: "6".into(), role_ids: vec![] }];
+        run.role_map.set("top", "32".into());
+        run.apply_role_hierarchy(&snap).await.unwrap();
+        assert_eq!(h.calls_to("PATCH", "/guilds/1/roles")[0].body, json!([{"id": "32", "position": 1}]), "clamped below the actor (pos 2)");
+        run.replace_member_roles(&snap).await.unwrap();
+        assert_eq!(h.calls_to("PATCH", "/guilds/1/members/6")[0].body, json!({"roles": ["31"]}), "Head-Admin is kept on its holder");
     }
 
     #[tokio::test]

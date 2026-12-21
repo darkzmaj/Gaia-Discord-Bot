@@ -1008,7 +1008,19 @@ impl GaiaRepository {
         Ok(())
     }
     pub fn purge_expired_backups(&self, at: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM guild_backups WHERE source_removed_at IS NOT NULL AND source_removed_at <= ?", params![at])?;
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // restore_operations pins its backup (ON DELETE RESTRICT): drop finished restore history of expired
+        // backups first, and skip backups a restore still uses so one pin cannot fail the purge for every guild.
+        tx.execute(
+            "DELETE FROM restore_operations WHERE status NOT IN ('planned','running') AND backup_id IN (SELECT backup_id FROM guild_backups WHERE source_removed_at IS NOT NULL AND source_removed_at <= ?1)",
+            params![at],
+        )?;
+        tx.execute(
+            "DELETE FROM guild_backups WHERE source_removed_at IS NOT NULL AND source_removed_at <= ?1 AND NOT EXISTS (SELECT 1 FROM restore_operations r WHERE r.backup_id = guild_backups.backup_id)",
+            params![at],
+        )?;
+        tx.commit()?;
         Ok(())
     }
     pub fn create_restore_operation(&self, o: &NewRestoreOperation) -> Result<()> {
@@ -1281,6 +1293,23 @@ mod tests {
         r.store_backup(&backup("other", "a", "2026-01-02T00:00:00.000Z"), None, None).unwrap();
         r.store_backup(&backup("safety", "a", "2026-01-03T00:00:00.000Z"), Some("source"), None).unwrap();
         assert_eq!(ids(&r, "a"), ["safety", "source"]);
+    }
+    #[test]
+    fn purge_is_not_blocked_by_restore_referenced_backup() {
+        let r = repo();
+        r.store_backup(&backup("one", "a", "2026-01-01T00:00:00.000Z"), None, None).unwrap();
+        r.store_backup(&backup("two", "b", "2026-01-01T00:00:00.000Z"), None, None).unwrap();
+        r.store_backup(&backup("busy", "c", "2026-01-01T00:00:00.000Z"), None, None).unwrap();
+        r.create_restore_operation(&restore("r1", "one", "completed")).unwrap();
+        r.create_restore_operation(&restore("r2", "busy", "running")).unwrap();
+        for g in ["a", "b", "c"] {
+            r.mark_backup_source_removed(g).unwrap();
+        }
+        r.purge_expired_backups("2099-01-01T00:00:00.000Z").unwrap();
+        assert!(ids(&r, "a").is_empty(), "finished restore history no longer pins the expired backup");
+        assert!(ids(&r, "b").is_empty(), "other guilds' expired backups are purged");
+        assert_eq!(ids(&r, "c"), ["busy"], "a backup a restore is still using is kept");
+        assert_eq!(restore_row(&r, "r2").0, "running");
     }
     fn restore_row(r: &GaiaRepository, id: &str) -> (String, Option<String>) {
         r.conn()
