@@ -63,7 +63,7 @@ Gaia is written in **Rust** and **Ruby**:
 - `ruby/` (Ruby): operations tooling — migrations, command synchronization, command diagnostics — driven by the `Rakefile`.
 - `db/migrations/*.sql` and `shared/commands.json` are shared: the Rust bot embeds them at compile time, the Ruby tools read them at run time, and both compute the same command-schema fingerprint.
 
-1. Install Rust 1.85+ (rustup) and Ruby 3.1+ with Bundler.
+1. Install Rust 1.89+ (rustup) and Ruby 3.1+ with Bundler.
 2. Run `bundle install`.
 3. Copy `.env.example` to `.env` and add `DISCORD_TOKEN`.
 4. Run `rake migrate` (the bot also migrates on startup).

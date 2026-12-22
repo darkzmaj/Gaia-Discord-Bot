@@ -3,7 +3,7 @@
 Thanks for helping. Bug reports, fixes and focused features are welcome.
 
 1. Open an issue first for anything larger than a small fix, so we can agree on the approach.
-2. Install Rust 1.85+ and Ruby 3.1+ with Bundler, then run `bundle install`.
+2. Install Rust 1.89+ and Ruby 3.1+ with Bundler, then run `bundle install`.
 3. Before opening a pull request, run:
    ```bash
    cargo clippy --all-targets -- -D warnings
